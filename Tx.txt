@@ -1,0 +1,321 @@
+#include "main.h"
+#include <stdio.h>
+#include <string.h>
+
+static uint32_t state = 0xFFFFFFFF;  // Initial state for PRBS (32-bit for example)
+volatile uint32_t prbs_value = 0;    // Current PRBS value
+
+/* Private variables */
+TIM_HandleTypeDef htim3;
+UART_HandleTypeDef huart2;
+
+/* Function prototypes */
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_TIM3_Init(void);
+
+void switch_PC8_to_GPIO_output(GPIO_PinState level);
+void switch_PC8_to_PWM(void);
+uint32_t prbs32_shift(void);
+void setup_Timer_for_FSK(uint32_t prbs_bit);
+void Error_Handler(void);
+
+/**
+  * @brief  Main program.
+  */
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+    MX_TIM3_Init();
+
+    // Print initial debug message
+	char initMsg[50];
+	sprintf(initMsg, "BFSK + PRBS Active\r\n");
+	HAL_UART_Transmit(&huart2, (uint8_t *)initMsg, strlen(initMsg), HAL_MAX_DELAY);
+    HAL_Delay(5000);
+
+    while (1)
+    {
+        // For demonstration, generate a pseudo PRBS value.
+    	prbs_value = prbs32_shift();
+
+    	// Convert PRBS value to grouped binary string
+    	char groupedPRBS[43]; // 32 bits + 3 spaces + null terminator
+    	int idx = 0;
+    	for (int i = 0; i < 32; i++) {
+    	    groupedPRBS[idx++] = (prbs_value & (1UL << (31 - i))) ? '1' : '0';
+    	    if ((i + 1) % 8 == 0 && i != 31) {
+    	        groupedPRBS[idx++] = ' ';
+    	    }
+    	}
+    	groupedPRBS[idx] = '\0';
+
+        // Declare this only once with a safe size
+        char cycleMsg[80];
+        sprintf(cycleMsg, "PRBS Sequence: %s (0x%08lX)\r\n", groupedPRBS, prbs_value);
+        HAL_UART_Transmit(&huart2, (uint8_t *)cycleMsg, strlen(cycleMsg), HAL_MAX_DELAY);
+
+        HAL_Delay(3000);
+
+    	char wkup[50];
+    	sprintf(wkup, "Wake up Signal \r\n");
+    	HAL_UART_Transmit(&huart2, (uint8_t *)wkup, strlen(wkup), HAL_MAX_DELAY);
+
+    	// Send a constant 3.3V
+    	switch_PC8_to_GPIO_output(GPIO_PIN_SET);
+    	HAL_Delay(1000);
+    	// Send LOW (0V)
+    	switch_PC8_to_GPIO_output(GPIO_PIN_RESET);
+
+    	char wkupf[50];
+    	sprintf(wkupf, "Finished Wake up Signal \r\n");
+    	HAL_UART_Transmit(&huart2, (uint8_t *)wkupf, strlen(wkupf), HAL_MAX_DELAY);
+    	char sd[50];
+    	sprintf(sd, "Sending Data \r\n");
+    	HAL_UART_Transmit(&huart2, (uint8_t *)sd, strlen(sd), HAL_MAX_DELAY);
+
+    	switch_PC8_to_PWM();
+    	// Now start FSK
+        // Here, we just use alternating bits.
+        for (uint32_t i = 0; i < 32; i++) {
+            uint32_t prbs_bit = (prbs_value >> (31 - i)) & 1;  // Extract each bit
+
+            // Change timer frequency based on the PRBS bit.
+            setup_Timer_for_FSK(prbs_bit);
+            HAL_Delay(500);
+        }
+
+        HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_3);         // Stop PWM on TIM3_CH2 (PC8)
+        char cycleMsg1[] = "Finished one PRBS cycle\r\n";
+        HAL_UART_Transmit(&huart2, (uint8_t *)cycleMsg1, strlen(cycleMsg1), HAL_MAX_DELAY);
+        HAL_Delay(5000);
+        char cycleMsg2[] = "Next PRBS cycle\r\n";
+        HAL_UART_Transmit(&huart2, (uint8_t *)cycleMsg2, strlen(cycleMsg2), HAL_MAX_DELAY);
+        HAL_Delay(2000);
+    }
+}
+
+/**
+  * @brief  Shifts the PRBS (here using a simple 32-bit LFSR for example).
+  * @retval The new PRBS state.
+  */
+uint32_t prbs32_shift(void)
+{
+    uint32_t feedback = ((state >> 31) ^ (state >> 21) ^ (state >> 1) ^ (state >> 0)) & 1;
+    state = (state << 1) | feedback;
+    return state;
+}
+
+// Switch PC8 to GPIO output (manual mode)
+void switch_PC8_to_GPIO_output(GPIO_PinState level) {
+    HAL_TIM_PWM_Stop(&htim3, TIM_CHANNEL_3);  // Stop PWM
+
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_8;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, level);
+}
+
+// Switch PC8 back to Timer PWM mode
+void switch_PC8_to_PWM(void) {
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_PIN_8;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF2_TIM3;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+    HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);  // Restart PWM
+}
+
+
+/**
+  * @brief  Configures the timer for FSK by updating ARR and CCR2.
+  * @param  prbs_bit: The current PRBS bit (0 or 1).
+  */
+
+
+//if frequency is higher i want to read in pin PA6 bit = 1. I need to count how many times the pin is on? or i need to read when the frequency changes in the pin?
+
+void setup_Timer_for_FSK(uint32_t prbs_bit) {
+    // Step 2: Now update the timer frequency for the *next* bit
+    if (prbs_bit == 1) {
+    	TIM3->PSC = 0; // prescaler
+        TIM3->ARR = 999;   // frequency (16kHz)
+        TIM3->CCR3 = TIM3->ARR / 2;  // 50% duty cycle
+    } else {
+    	TIM3->PSC = 1;
+        TIM3->ARR = 999;  // frequency (8kHz)
+        TIM3->CCR3 = TIM3->ARR / 2;  // 50% duty cycle
+    }
+}
+
+/**
+  * @brief  Reads the digital state from PA6.
+  * @retval 0 or 1.
+  */
+
+
+
+/**
+  * @brief  System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+    RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK
+                                  | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+    {
+        Error_Handler();
+    }
+
+    PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USART2;
+    PeriphClkInit.Usart2ClockSelection = RCC_USART2CLKSOURCE_PCLK1;
+    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief  TIM3 Initialization Function
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+    TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+    TIM_MasterConfigTypeDef sMasterConfig = {0};
+    TIM_OC_InitTypeDef sConfigOC = {0};
+
+    htim3.Instance = TIM3;
+    htim3.Init.Prescaler = 0; // Use no prescaler so timer clock = 16 MHz
+    htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+    htim3.Init.Period = 16;   // Default period, will be overridden in setup_Timer_for_FSK
+    htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+    if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+    sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+    if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    sConfigOC.OCMode = TIM_OCMODE_PWM1;
+    sConfigOC.Pulse = 8;
+    sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+    sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+    if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    HAL_TIM_MspPostInit(&htim3);
+}
+
+/**
+  * @brief  USART2 Initialization Function
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance = USART2;
+    huart2.Init.BaudRate = 115200;
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits = UART_STOPBITS_1;
+    huart2.Init.Parity = UART_PARITY_NONE;
+    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+    huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+    huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+    {
+        Error_Handler();
+    }
+}
+
+/**
+  * @brief  GPIO Initialization Function
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    // Enable clocks
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+
+    // Configure PC8 for TIM3_CH2 PWM output
+    GPIO_InitStruct.Pin = GPIO_PIN_8;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    GPIO_InitStruct.Alternate = GPIO_AF2_TIM3;  // TIM3_CH2 alternate function
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+}
+
+/**
+  * @brief  Error Handler
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* USER CODE END Error_Handler_Debug */
+}
+
+#ifdef  USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */

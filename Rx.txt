@@ -1,0 +1,223 @@
+#include "main.h"
+#include <stdio.h>
+#include <string.h>
+
+#define TOTAL_BITS 32
+#define WAKE_BURST_MS 1000   /* length of the wake‑up carrier (adjust) */
+
+/* Private variables */
+TIM_HandleTypeDef htim3;
+UART_HandleTypeDef huart2;
+
+volatile uint8_t signal_detected = 0;
+
+/* Function prototypes */
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+
+/******************************************************************************************
+ *  main()
+ *****************************************************************************************/
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+
+    while (1)
+    {
+        /* ---------- 1. Sleep until wake‑up burst (rising edge on PA6) ------------------ */
+        while (!signal_detected)
+        {
+            const char sleepMsg[] = "MCU going to sleep...\r\n";
+            HAL_UART_Transmit(&huart2, (uint8_t *)sleepMsg, sizeof(sleepMsg) - 1, HAL_MAX_DELAY);
+
+            HAL_SuspendTick();
+            HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+            HAL_ResumeTick();
+        }
+
+        signal_detected = 0;                 /* clear flag for next iteration            */
+        HAL_NVIC_DisableIRQ(EXTI4_15_IRQn);   /* avoid spurious interrupts during decode  */
+
+        HAL_UART_Transmit(&huart2,
+                          (uint8_t *)"MCU woke up, waiting for payload...\r\n",
+                          40, HAL_MAX_DELAY);
+
+        /* ---------- 2. Wait until the 1‑s wake‑up carrier has ended ------------------- */
+        HAL_Delay(WAKE_BURST_MS);             /* simple, deterministic delay (1 s)        */
+
+        /* Optional: flush pin state changes that may still be present */
+        (void)HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_6);
+
+        HAL_UART_Transmit(&huart2,
+                          (uint8_t *)"Receiving 32 bits...\r\n",
+                          23, HAL_MAX_DELAY);
+
+        /* ---------- 3. Receive 32 BFSK bits ------------------------------------------ */
+        uint32_t received = 0;
+        uint8_t  abort    = 0;
+
+        for (uint8_t i = 0; i < TOTAL_BITS; i++)
+        {
+            uint32_t toggleCount = 0;
+            uint8_t  lastState   = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_6);
+            uint32_t startTime   = HAL_GetTick();
+
+            while (HAL_GetTick() - startTime < 500) /* 500ms symbol window */
+            {
+                uint8_t currentState = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_6);
+                if (currentState != lastState)
+                {
+                    toggleCount++;
+                    lastState = currentState;
+                }
+            }
+
+            /* ---- Early‑abort: a silent symbol => invalid frame --------------------- */
+            if (toggleCount == 0)
+            {
+                char errMsg[64];
+                sprintf(errMsg,
+                        "Bit %02d: no toggles detected -> aborting reception\r\n", i);
+                HAL_UART_Transmit(&huart2, (uint8_t *)errMsg,
+                                  strlen(errMsg), HAL_MAX_DELAY);
+
+                abort = 1;
+                break;
+            }
+
+            uint8_t bit = (toggleCount >= 6000) ? 1 : 0; /* threshold = 6000 toggles */
+            received = (received << 1) | bit;
+
+            char msg[64];
+            sprintf(msg, "Bit %02d = %d (Toggles: %lu)\r\n", i, bit, toggleCount);
+            HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+        }
+
+        /* ---------- 4. Handle abort or normal completion ----------------------------- */
+        if (abort)
+        {
+            HAL_NVIC_EnableIRQ(EXTI4_15_IRQn);   /* re‑arm EXTI for next burst */
+            continue;                            /* restart main loop          */
+        }
+
+        /* Format binary string for UART */
+        char groupedStr[43]; /* 32 bits + 3 spaces + NUL */
+        int idx = 0;
+        for (int i = 0; i < 32; i++)
+        {
+            groupedStr[idx++] = (received & (1UL << (31 - i))) ? '1' : '0';
+            if ((i + 1) % 8 == 0 && i != 31)
+                groupedStr[idx++] = ' ';
+        }
+        groupedStr[idx] = '\0';
+
+        char resultMsg[100];
+        sprintf(resultMsg, "Sequence: %s (0x%08lX)\r\n", groupedStr, received);
+        HAL_UART_Transmit(&huart2, (uint8_t *)resultMsg, strlen(resultMsg), HAL_MAX_DELAY);
+
+        HAL_NVIC_EnableIRQ(EXTI4_15_IRQn);       /* ready for next frame */
+    }
+}
+
+/******************************************************************************************
+ *  Interrupts
+ *****************************************************************************************/
+void EXTI4_15_IRQHandler(void)
+{
+    if (__HAL_GPIO_EXTI_GET_IT(GPIO_PIN_6) != RESET)
+    {
+        __HAL_GPIO_EXTI_CLEAR_IT(GPIO_PIN_6);
+        HAL_GPIO_EXTI_Callback(GPIO_PIN_6);
+    }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if (GPIO_Pin == GPIO_PIN_6)
+    {
+        if (HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_6) == GPIO_PIN_SET) /* rising edge */
+        {
+            signal_detected = 1;
+            HAL_UART_Transmit(&huart2,
+                              (uint8_t *)"EXTI rising edge confirmed on PA6\r\n",
+                              35, HAL_MAX_DELAY);
+        }
+    }
+}
+
+/******************************************************************************************
+ *  Peripheral initialisation & helpers
+ *****************************************************************************************/
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+    RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_MSI;
+    RCC_OscInitStruct.MSIState            = RCC_MSI_ON;
+    RCC_OscInitStruct.MSICalibrationValue = 0;
+    RCC_OscInitStruct.MSIClockRange       = RCC_MSIRANGE_5;
+    RCC_OscInitStruct.PLL.PLLState        = RCC_PLL_NONE;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+        Error_Handler();
+
+    RCC_ClkInitStruct.ClockType      = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
+                                       RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_MSI;
+    RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+        Error_Handler();
+}
+
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance                    = USART2;
+    huart2.Init.BaudRate               = 115200;
+    huart2.Init.WordLength             = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits               = UART_STOPBITS_1;
+    huart2.Init.Parity                 = UART_PARITY_NONE;
+    huart2.Init.Mode                   = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl              = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling           = UART_OVERSAMPLING_16;
+    huart2.Init.OneBitSampling         = UART_ONE_BIT_SAMPLE_DISABLE;
+    huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+        Error_Handler();
+}
+
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    GPIO_InitStruct.Pin  = GPIO_PIN_6;
+    GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
+    GPIO_InitStruct.Pull = GPIO_PULLDOWN;  /* keep pin low when idle */
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    HAL_NVIC_SetPriority(EXTI4_15_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(EXTI4_15_IRQn);
+}
+
+void Error_Handler(void)
+{
+    __disable_irq();
+    while (1) {}
+}
+
+#ifdef USE_FULL_ASSERT
+void assert_failed(uint8_t *file, uint32_t line) {}
+#endif
